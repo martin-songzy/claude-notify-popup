@@ -138,15 +138,60 @@ async function resolvePwsh($: EngineInterface, rt: RuntimeState): Promise<string
   return rt.cachedPwsh
 }
 
-async function loadTelegramConfig($: EngineInterface): Promise<TelegramConfig> {
-  let dotEnv: Record<string, string> = {}
+async function loadDotEnvFile(
+  $: EngineInterface,
+  filePath: string,
+): Promise<Record<string, string>> {
   try {
-    const raw = await $.fs.read(`${$.plugin.root}/.env`)
+    const raw = await $.fs.read(filePath)
     if (typeof raw === 'string') {
-      dotEnv = parseDotEnv(raw)
+      return parseDotEnv(raw)
     }
   } catch {
-    // .env 不存在时允许回退到环境变量
+    // 配置文件不存在或不可读时跳过
+  }
+  return {}
+}
+
+async function loadTelegramConfig($: EngineInterface): Promise<TelegramConfig> {
+  const envFilePaths: string[] = []
+  const seen = new Set<string>()
+  const addPath = (p: string) => {
+    const normalized = p.trim().replace(/[\\/]+/g, '/')
+    if (!normalized) return
+    const key = normalized.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    envFilePaths.push(normalized)
+  }
+
+  addPath(`${$.plugin.root}/.env`)
+
+  const configDir = (await $.env.get('CLAUDE_CONFIG_DIR'))?.trim().replace(/[\\/]+$/, '')
+  if (configDir) {
+    addPath(`${configDir}/notify-popup.env`)
+  }
+
+  const homeDir = (
+    (await $.env.get('USERPROFILE')) ||
+    (await $.env.get('HOME')) ||
+    ''
+  )
+    .trim()
+    .replace(/[\\/]+$/, '')
+  if (homeDir) {
+    addPath(`${homeDir}/.claude/notify-popup.env`)
+  }
+
+  // 按优先级合并：前面文件中的非空项优先，缺项由后面的文件补齐
+  const dotEnv: Record<string, string> = {}
+  for (const envPath of envFilePaths) {
+    const parsed = await loadDotEnvFile($, envPath)
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!dotEnv[k] && v.trim()) {
+        dotEnv[k] = v
+      }
+    }
   }
 
   const botToken =
@@ -172,6 +217,13 @@ async function loadTelegramConfig($: EngineInterface): Promise<TelegramConfig> {
     proxy,
     disableNotification: silentRaw.toLowerCase() === 'true',
   }
+}
+
+function missingTelegramKeys(cfg: TelegramConfig): string[] {
+  const missing: string[] = []
+  if (!cfg.botToken) missing.push('TELEGRAM_BOT_TOKEN')
+  if (!cfg.chatId) missing.push('TELEGRAM_CHAT_ID')
+  return missing
 }
 
 function fireWindowsPopup(
@@ -412,8 +464,15 @@ export const register: Register = on => {
     const raw = e.args.trim().toLowerCase()
     if (!raw) {
       const ch = await read($, channelsAtom)
+      let tgStatus = ch.telegram ? '开' : '关'
+      if (ch.telegram) {
+        const missing = missingTelegramKeys(await loadTelegramConfig($))
+        if (missing.length > 0) {
+          tgStatus = `开（未配置 ${missing.join('、')}）`
+        }
+      }
       return {
-        text: `弹窗：${ch.popup ? '开' : '关'}；Telegram：${ch.telegram ? '开' : '关'}`,
+        text: `弹窗：${ch.popup ? '开' : '关'}；Telegram：${tgStatus}`,
       }
     }
 
@@ -442,6 +501,15 @@ export const register: Register = on => {
       ...prev,
       [channel]: enabled,
     }))
+
+    if (channel === 'telegram' && enabled) {
+      const missing = missingTelegramKeys(await loadTelegramConfig($))
+      if (missing.length > 0) {
+        return {
+          text: `Telegram通知已开启（警告：未检测到 ${missing.join('、')}，消息暂不会发送；请在 settings.json 的 env 或 ~/.claude/notify-popup.env 中配置）`,
+        }
+      }
+    }
 
     return {
       text: `${channel === 'popup' ? '弹窗' : 'Telegram'}通知已${enabled ? '开启' : '关闭'}`,

@@ -35,13 +35,17 @@ function setupHarness(
   runs: RunCall[],
   fetches: FetchCall[],
   dotEnvContent = '',
+  overrides?: {
+    env?: (name: string) => string | undefined
+    read?: (path: string) => string
+  },
 ) {
   const clock = mock.clock(on, { now: 100_000 })
   on('command.register', () => ({ value: { command: 'notify' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.state', (_, e) => ({ status: e.status }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('env.get', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: overrides?.env ? overrides.env(e.name) : undefined }))
   on('fs.stat', () => ({
     value: {
       kind: 'file' as const,
@@ -51,7 +55,9 @@ function setupHarness(
       version: 1,
     },
   }))
-  on('fs.read', () => ({ value: dotEnvContent }))
+  on('fs.read', (_, e) => ({
+    value: overrides?.read ? overrides.read(e.path) : dotEnvContent,
+  }))
   on('process.run', (_, e) => {
     runs.push({ argv: e.argv, stdin: e.init?.stdin })
     return {
@@ -90,7 +96,12 @@ function setupHarness(
 test('/notify toggles popup and telegram and updates SessionMode badge', async ($, on) => {
   const runs: RunCall[] = []
   const fetches: FetchCall[] = []
-  const clock = setupHarness(on, runs, fetches)
+  const clock = setupHarness(
+    on,
+    runs,
+    fetches,
+    'TELEGRAM_BOT_TOKEN=dummy-token\nTELEGRAM_CHAT_ID=123456',
+  )
 
   on('ui.render', { component: 'SessionMode' }, ($, e) => {
     const { Text } = $.ui.resolve(e)
@@ -315,3 +326,61 @@ test('Subagent suppresses Stop, alerts after 30 min, and notifies on SubagentSto
   expect(runs.length).toBe(2)
   expect(decodeStdinLines(runs[1]?.stdin)[0]).toBe('Claude 完成')
 })
+
+test('/notify warns when Telegram credentials are missing and reads persistent notify-popup.env', async ($, on) => {
+  const runs: RunCall[] = []
+  const fetches: FetchCall[] = []
+  let hasPersistentEnv = false
+  const clock = setupHarness(on, runs, fetches, '', {
+    env: name => {
+      if (name === 'CLAUDE_CONFIG_DIR') return 'D:\\config\\claude'
+      if (name === 'TELEGRAM_CHAT_ID') return '555666'
+      return undefined
+    },
+    read: path => {
+      if (hasPersistentEnv && /[\\/]notify-popup\.env$/i.test(path)) {
+        return 'TELEGRAM_BOT_TOKEN=persistent-token-789\n'
+      }
+      return ''
+    },
+  })
+
+  await $.session.start({
+    cwd: 'D:\\work\\demo',
+    surface: 'terminal',
+    isInteractive: true,
+  })
+
+  const warnOn = await $.command.run({
+    command: 'notify',
+    args: 'tg on',
+    ...CMD_BASE,
+  })
+  expect(warnOn.text).toContain('未检测到 TELEGRAM_BOT_TOKEN')
+
+  const warnStatus = await $.command.run({
+    command: 'notify',
+    args: '',
+    ...CMD_BASE,
+  })
+  expect(warnStatus.text).toContain('未配置 TELEGRAM_BOT_TOKEN')
+
+  hasPersistentEnv = true
+  const okOn = await $.command.run({
+    command: 'notify',
+    args: 'tg on',
+    ...CMD_BASE,
+  })
+  expect(okOn.text).toBe('Telegram通知已开启')
+
+  await $.classic.Stop({ stop_hook_active: false, cwd: 'D:\\work\\demo' })
+  await clock.advance(1500)
+  expect(fetches.length).toBe(1)
+  expect(fetches[0]?.url).toBe(
+    'https://api.telegram.org/botpersistent-token-789/sendMessage',
+  )
+  expect(JSON.parse(fetches[0]?.body ?? '{}')).toMatchObject({
+    chat_id: '555666',
+  })
+})
+
