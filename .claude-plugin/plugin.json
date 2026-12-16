@@ -1,0 +1,22 @@
+{
+  "name": "notify-popup",
+  "version": "0.2.0",
+  "description": "Self-contained Windows desktop popup and Telegram notifications with /notify command and footer status",
+  "author": {
+    "name": "martin-songzy"
+  },
+  "repository": "https://github.com/martin-songzy/claude-notify-popup",
+  "keywords": [
+    "claude-code",
+    "plugin",
+    "windows",
+    "notification",
+    "popup",
+    "telegram"
+  ],
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "network": {
+    "hosts": ["api.telegram.org"]
+  }
+}

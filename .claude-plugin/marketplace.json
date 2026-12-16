@@ -1,0 +1,13 @@
+{
+  "name": "claude-notify-popup",
+  "description": "Windows desktop popup and Telegram notifications for Claude Code",
+  "owner": {
+    "name": "martin-songzy"
+  },
+  "plugins": [
+    {
+      "name": "notify-popup",
+      "source": "./"
+    }
+  ]
+}

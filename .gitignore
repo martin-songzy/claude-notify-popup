@@ -1,0 +1,8 @@
+.env
+.env.local
+.env.*.local
+.claude-plugin/types/
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
