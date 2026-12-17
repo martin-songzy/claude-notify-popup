@@ -1,4 +1,4 @@
-import type { On, RenderElement } from 'claude-code'
+import type { AgentInfo, On, RenderElement } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 type RunCall = {
@@ -38,6 +38,7 @@ function setupHarness(
   overrides?: {
     env?: (name: string) => string | undefined
     read?: (path: string) => string
+    agents?: () => AgentInfo[]
   },
 ) {
   const clock = mock.clock(on, { now: 100_000 })
@@ -46,6 +47,9 @@ function setupHarness(
   on('session.state', (_, e) => ({ status: e.status }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('env.get', (_, e) => ({ value: overrides?.env ? overrides.env(e.name) : undefined }))
+  if (overrides?.agents) {
+    on('agent.list', () => ({ value: overrides.agents!() }))
+  }
   on('fs.stat', () => ({
     value: {
       kind: 'file' as const,
@@ -383,4 +387,122 @@ test('/notify warns when Telegram credentials are missing and reads persistent n
     chat_id: '555666',
   })
 })
+
+test('Subagent StopFailure is ignored and only main-thread StopFailure alerts', async ($, on) => {
+  const runs: RunCall[] = []
+  const fetches: FetchCall[] = []
+  const clock = setupHarness(on, runs, fetches)
+
+  await $.session.start({
+    cwd: 'D:\\work\\demo',
+    surface: 'terminal',
+    isInteractive: true,
+  })
+
+  await $.classic.SubagentStart({ agent_id: 'sub-err', agent_type: 'Explore' })
+  await $.classic.StopFailure({
+    agent_id: 'sub-err',
+    error: 'server_error',
+    error_details: '子代理临时请求失败',
+    cwd: 'D:\\work\\demo',
+  })
+  await clock.settle()
+  expect(runs.length).toBe(0)
+
+  // 子代理报错后主代理正常完成，仍应正常触发「Claude 完成」而不是错误告警
+  await $.classic.Stop({ stop_hook_active: false, cwd: 'D:\\work\\demo' })
+  await clock.advance(1500)
+  expect(runs.length).toBe(1)
+  expect(decodeStdinLines(runs[0]?.stdin)[0]).toBe('Claude 完成')
+
+  // 主代理自身真正报错（无 agent_id）才弹出错误告警
+  await $.prompt.submit({
+    text: 'next turn',
+    wait: false,
+    origin: { kind: 'composer' },
+  })
+  await $.classic.StopFailure({
+    error: 'overloaded',
+    error_details: '主代理服务过载',
+    cwd: 'D:\\work\\demo',
+  })
+  await clock.settle()
+  expect(runs.length).toBe(2)
+  expect(decodeStdinLines(runs[1]?.stdin).slice(0, 2)).toEqual([
+    'Claude 遇到错误',
+    '主代理服务过载',
+  ])
+})
+
+function makeAgentInfo(
+  id: string,
+  status: AgentInfo['status'],
+  taskStatus: AgentInfo['taskStatus'] = status === 'completed' || status === 'failed' ? status : 'running',
+): AgentInfo {
+  return {
+    id,
+    description: `task ${id}`,
+    type: 'Explore',
+    status,
+    kind: 'local_agent',
+    taskStatus,
+    label: `task ${id}`,
+    startTime: 100_000,
+    cwd: 'D:\\work\\demo',
+    tokenCount: 0,
+    tokenSamples: [],
+    hasRow: true,
+  }
+}
+
+test('Multiple staggered subagents alert strictly every 30 min and stale subagents are pruned', async ($, on) => {
+  const runs: RunCall[] = []
+  const fetches: FetchCall[] = []
+  let liveAgents: AgentInfo[] = [
+    makeAgentInfo('sub-a', 'running'),
+    makeAgentInfo('sub-b', 'running'),
+  ]
+  const clock = setupHarness(on, runs, fetches, '', {
+    agents: () => liveAgents,
+  })
+
+  await $.session.start({
+    cwd: 'D:\\work\\demo',
+    surface: 'terminal',
+    isInteractive: true,
+  })
+
+  // 两个子代理错开 5 分钟启动
+  await $.classic.SubagentStart({ agent_id: 'sub-a', agent_type: 'Explore' })
+  await clock.advance(5 * 60_000)
+  await $.classic.SubagentStart({ agent_id: 'sub-b', agent_type: 'Explore' })
+
+  // 到 30 分钟时，sub-a 触发第 1 次超时告警
+  await clock.advance(25 * 60_000)
+  expect(runs.length).toBe(1)
+  expect(decodeStdinLines(runs[0]?.stdin)[0]).toBe('子代理超时')
+
+  // 再过 5 分钟（sub-b 满 30 分钟），因为统一冷却未满 30 分钟，不得重复弹窗
+  await clock.advance(5 * 60_000)
+  expect(runs.length).toBe(1)
+
+  // 再过 24 分钟（距上次告警共 29 分钟），仍不弹
+  await clock.advance(24 * 60_000)
+  expect(runs.length).toBe(1)
+
+  // 再过 1 分钟（距上次告警满 30 分钟），准时触发第 2 次超时告警
+  await clock.advance(60_000)
+  expect(runs.length).toBe(2)
+  expect(decodeStdinLines(runs[1]?.stdin)[0]).toBe('子代理超时')
+
+  // 模拟子代理异常结束未发 SubagentStop，但 agent.list 显示已结束
+  liveAgents = [
+    makeAgentInfo('sub-a', 'failed', 'failed'),
+    makeAgentInfo('sub-b', 'completed', 'completed'),
+  ]
+  await clock.advance(40 * 60_000)
+  // 幽灵子代理被清理，不再继续弹超时告警
+  expect(runs.length).toBe(2)
+})
+
 

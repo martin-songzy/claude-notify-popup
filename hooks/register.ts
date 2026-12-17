@@ -33,9 +33,10 @@ const channelsAtom = atom(
   { shape: 'notify-channels-1' },
 )
 
+const ACTIVE_AGENT_STATUSES = new Set(['pending', 'running', 'waiting'])
+
 type SubagentTrack = {
   startedAt: number
-  nextDue: number
 }
 
 type TelegramConfig = {
@@ -55,6 +56,7 @@ type RuntimeState = {
   completionTimer: Timer | undefined
   pollTimer: Timer | undefined
   cachedPwsh: string | undefined
+  lastTimeoutAlertAt: number
   activeSubagents: Map<string, SubagentTrack>
   lastFired: Map<string, number>
 }
@@ -397,13 +399,39 @@ function scheduleCompletion(
   })
 }
 
+async function pruneInactiveSubagents(
+  $: EngineInterface,
+  rt: RuntimeState,
+): Promise<void> {
+  if (rt.activeSubagents.size === 0) return
+  try {
+    const listed = await $.agent.list()
+    if (!Array.isArray(listed)) return
+    const liveIds = new Set<string>()
+    for (const agent of listed) {
+      if (ACTIVE_AGENT_STATUSES.has(agent.status)) {
+        liveIds.add(agent.id)
+      }
+    }
+    for (const id of [...rt.activeSubagents.keys()]) {
+      if (!liveIds.has(id)) {
+        rt.activeSubagents.delete(id)
+      }
+    }
+  } catch {
+    // 宿主不支持或查询失败时保留本地跟踪状态
+  }
+}
+
 async function checkSubagentTimeouts(
   $: EngineInterface,
   rt: RuntimeState,
 ): Promise<void> {
   if (!rt.isInteractive) return
+  await pruneInactiveSubagents($, rt)
   if (rt.activeSubagents.size === 0) {
     stopPollTimer(rt)
+    rt.lastTimeoutAlertAt = -Infinity
     if (rt.waitingForChildren && !rt.hadErrorThisTurn && rt.sessionStatus === 'idle') {
       scheduleCompletion($, rt)
     }
@@ -411,17 +439,16 @@ async function checkSubagentTimeouts(
   }
 
   const now = await $.clock.now()
-  let overdue = false
+  let hasOverdue = false
   for (const entry of rt.activeSubagents.values()) {
-    if (now >= entry.nextDue) {
-      overdue = true
-      entry.nextDue =
-        entry.nextDue +
-        (Math.floor((now - entry.nextDue) / REMINDER_MS) + 1) * REMINDER_MS
+    if (now - entry.startedAt >= REMINDER_MS) {
+      hasOverdue = true
+      break
     }
   }
 
-  if (overdue) {
+  if (hasOverdue && now - rt.lastTimeoutAlertAt >= REMINDER_MS) {
+    rt.lastTimeoutAlertAt = now
     await notify($, rt, 'child-timeout', '子代理超时', '请检查状态', 'Exclamation')
   }
 }
@@ -444,6 +471,7 @@ export const register: Register = on => {
     completionTimer: undefined,
     pollTimer: undefined,
     cachedPwsh: undefined,
+    lastTimeoutAlertAt: -Infinity,
     activeSubagents: new Map<string, SubagentTrack>(),
     lastFired: new Map<string, number>(),
   }
@@ -540,10 +568,11 @@ export const register: Register = on => {
 
   on('classic.SubagentStart', async ($, e, next) => {
     const now = await $.clock.now()
-    rt.activeSubagents.set(e.agent_id, {
-      startedAt: now,
-      nextDue: now + REMINDER_MS,
-    })
+    if (!rt.activeSubagents.has(e.agent_id)) {
+      rt.activeSubagents.set(e.agent_id, {
+        startedAt: now,
+      })
+    }
     ensurePollTimer($, rt)
     return next(e)
   })
@@ -552,6 +581,7 @@ export const register: Register = on => {
     rt.activeSubagents.delete(e.agent_id)
     if (rt.activeSubagents.size === 0) {
       stopPollTimer(rt)
+      rt.lastTimeoutAlertAt = -Infinity
       const hasBg = (e.background_tasks?.length ?? 0) > 0
       if (
         rt.waitingForChildren &&
@@ -566,6 +596,16 @@ export const register: Register = on => {
   })
 
   on('classic.StopFailure', async ($, e, next) => {
+    // 忽略子代理自身的 API 报错，仅主代理无法处理导致终止时告警
+    if (e.agent_id) {
+      rt.activeSubagents.delete(e.agent_id)
+      if (rt.activeSubagents.size === 0) {
+        stopPollTimer(rt)
+        rt.lastTimeoutAlertAt = -Infinity
+      }
+      return next(e)
+    }
+
     rt.hadErrorThisTurn = true
     waitingReset(rt)
     const detail = shortText(
@@ -580,6 +620,7 @@ export const register: Register = on => {
 
   on('classic.Stop', async ($, e, next) => {
     if (rt.hadErrorThisTurn) return next(e)
+    await pruneInactiveSubagents($, rt)
     const hasRunningChildren =
       rt.activeSubagents.size > 0 || (e.background_tasks?.length ?? 0) > 0
     if (hasRunningChildren) {
@@ -605,6 +646,7 @@ export const register: Register = on => {
   on('session.end', ($, e, next) => {
     stopAllTimers(rt)
     rt.activeSubagents.clear()
+    rt.lastTimeoutAlertAt = -Infinity
     rt.lastFired.clear()
     rt.waitingForChildren = false
     rt.hadErrorThisTurn = false
