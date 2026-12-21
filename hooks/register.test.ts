@@ -287,7 +287,7 @@ test('Notification and StopFailure fire immediately and StopFailure suppresses S
     error_details: 'API 请求频率超限',
     cwd: 'D:\\work\\demo',
   })
-  await clock.settle()
+  await clock.advance(400)
   expect(runs.length).toBe(2)
   expect(decodeStdinLines(runs[1]?.stdin).slice(0, 2)).toEqual([
     'Claude 遇到错误',
@@ -426,13 +426,80 @@ test('Subagent StopFailure is ignored and only main-thread StopFailure alerts', 
     error_details: '主代理服务过载',
     cwd: 'D:\\work\\demo',
   })
-  await clock.settle()
+  await clock.advance(400)
   expect(runs.length).toBe(2)
   expect(decodeStdinLines(runs[1]?.stdin).slice(0, 2)).toEqual([
     'Claude 遇到错误',
     '主代理服务过载',
   ])
 })
+
+test(
+  'Suppresses StopFailure notification while model-retry is retrying, and alerts once retries stop',
+  {
+    plugins: [
+      {
+        name: 'model-retry',
+        register: on => {
+          let failures = 0
+          on('classic.StopFailure', async ($, e, next) => {
+            failures += 1
+            const retrying = failures <= 2
+            await $.state.set(
+              { plugin: 'model-retry', key: 'status' } as never,
+              {
+                shape: 'model-retry-status-2',
+                value: { retrying },
+              } as never,
+            )
+            return next(e)
+          })
+        },
+      },
+    ],
+  },
+  async ($, on) => {
+    const runs: RunCall[] = []
+    const fetches: FetchCall[] = []
+    const clock = setupHarness(on, runs, fetches)
+
+    await $.session.start({
+      cwd: 'D:\\work\\demo',
+      surface: 'terminal',
+      isInteractive: true,
+    })
+
+    // 第 1、2 次失败：model-retry 接管重试（retrying: true）-> notify-popup 不弹窗
+    await $.classic.StopFailure({
+      error: 'rate_limit',
+      error_details: 'HTTP 429 Too Many Requests',
+      cwd: 'D:\\work\\demo',
+    })
+    await clock.advance(1000)
+    expect(runs.length).toBe(0)
+
+    await $.classic.StopFailure({
+      error: 'server_error',
+      error_details: 'HTTP 503 Service Unavailable',
+      cwd: 'D:\\work\\demo',
+    })
+    await clock.advance(1000)
+    expect(runs.length).toBe(0)
+
+    // 第 3 次失败：model-retry 重试耗尽停止（retrying: false）-> 正常弹出错误通知
+    await $.classic.StopFailure({
+      error: 'rate_limit',
+      error_details: '所有模型重试均已失败',
+      cwd: 'D:\\work\\demo',
+    })
+    await clock.advance(400)
+    expect(runs.length).toBe(1)
+    expect(decodeStdinLines(runs[0]?.stdin).slice(0, 2)).toEqual([
+      'Claude 遇到错误',
+      '所有模型重试均已失败',
+    ])
+  },
+)
 
 function makeAgentInfo(
   id: string,

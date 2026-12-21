@@ -20,6 +20,7 @@ const FALLBACK_POWERSHELL = 'powershell.exe'
 const REMINDER_MS = 30 * 60_000
 const POLL_MS = 15_000
 const SETTLE_GRACE_MS = 1500
+const ERROR_SETTLE_GRACE_MS = 400
 const DEDUPE_MS = 3000
 const PROCESS_TIMEOUT_MS = 20_000
 const HTTP_TIMEOUT_MS = 15_000
@@ -51,9 +52,11 @@ type RuntimeState = {
   sessionCwd: string
   sessionStatus: 'busy' | 'waiting' | 'idle'
   hadErrorThisTurn: boolean
+  modelRetrying: boolean
   waitingForChildren: boolean
   generation: number
   completionTimer: Timer | undefined
+  errorTimer: Timer | undefined
   pollTimer: Timer | undefined
   cachedPwsh: string | undefined
   lastTimeoutAlertAt: number
@@ -72,6 +75,13 @@ function cancelCompletionTimer(rt: RuntimeState): void {
   }
 }
 
+function cancelErrorTimer(rt: RuntimeState): void {
+  if (rt.errorTimer) {
+    rt.errorTimer.cancel()
+    rt.errorTimer = undefined
+  }
+}
+
 function stopPollTimer(rt: RuntimeState): void {
   if (rt.pollTimer) {
     rt.pollTimer.cancel()
@@ -82,6 +92,7 @@ function stopPollTimer(rt: RuntimeState): void {
 function stopAllTimers(rt: RuntimeState): void {
   rt.generation += 1
   cancelCompletionTimer(rt)
+  cancelErrorTimer(rt)
   stopPollTimer(rt)
 }
 
@@ -374,6 +385,7 @@ async function finishCompletion(
   if (
     rt.generation !== version ||
     rt.hadErrorThisTurn ||
+    rt.modelRetrying ||
     rt.sessionStatus === 'busy'
   ) {
     return
@@ -396,6 +408,21 @@ function scheduleCompletion(
   rt.completionTimer = $.clock.after(SETTLE_GRACE_MS, () => {
     rt.completionTimer = undefined
     void finishCompletion($, rt, version, cwdOverride)
+  })
+}
+
+function scheduleErrorNotify(
+  $: EngineInterface,
+  rt: RuntimeState,
+  detail: string,
+  cwdOverride?: string,
+): void {
+  cancelErrorTimer(rt)
+  const version = rt.generation
+  rt.errorTimer = $.clock.after(ERROR_SETTLE_GRACE_MS, () => {
+    rt.errorTimer = undefined
+    if (rt.generation !== version || rt.modelRetrying) return
+    void notify($, rt, 'final-error', 'Claude 遇到错误', detail, 'Hand', cwdOverride)
   })
 }
 
@@ -466,9 +493,11 @@ export const register: Register = on => {
     sessionCwd: '',
     sessionStatus: 'idle',
     hadErrorThisTurn: false,
+    modelRetrying: false,
     waitingForChildren: false,
     generation: 0,
     completionTimer: undefined,
+    errorTimer: undefined,
     pollTimer: undefined,
     cachedPwsh: undefined,
     lastTimeoutAlertAt: -Infinity,
@@ -595,6 +624,27 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // 监听 model-retry 插件的状态变化（松耦合：未安装 model-retry 时不会触发）
+  on('state.set', ($, e, next) => {
+    const rec = e as { plugin?: unknown; key?: unknown; value?: unknown }
+    if (String(rec.plugin) === 'model-retry' && String(rec.key) === 'status') {
+      const raw = rec.value as
+        | { value?: { retrying?: unknown }; retrying?: unknown }
+        | undefined
+      const statusObj =
+        raw && typeof raw === 'object' && 'value' in raw && raw.value
+          ? raw.value
+          : raw
+      if (statusObj && typeof statusObj === 'object' && 'retrying' in statusObj) {
+        rt.modelRetrying = Boolean(statusObj.retrying)
+        if (rt.modelRetrying) {
+          cancelErrorTimer(rt)
+        }
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('classic.StopFailure', async ($, e, next) => {
     // 忽略子代理自身的 API 报错，仅主代理无法处理导致终止时告警
     if (e.agent_id) {
@@ -606,16 +656,21 @@ export const register: Register = on => {
       return next(e)
     }
 
+    const result = await next(e)
     rt.hadErrorThisTurn = true
     waitingReset(rt)
+    if (rt.modelRetrying) {
+      return result
+    }
+
     const detail = shortText(
       e.error_details ||
         (typeof e.error === 'string' ? e.error : '') ||
         '请求失败，请查看终端',
       80,
     )
-    await notify($, rt, 'final-error', 'Claude 遇到错误', detail, 'Hand', e.cwd)
-    return next(e)
+    scheduleErrorNotify($, rt, detail, e.cwd)
+    return result
   })
 
   on('classic.Stop', async ($, e, next) => {
@@ -650,6 +705,7 @@ export const register: Register = on => {
     rt.lastFired.clear()
     rt.waitingForChildren = false
     rt.hadErrorThisTurn = false
+    rt.modelRetrying = false
     return next(e)
   })
 }
@@ -658,4 +714,5 @@ function waitingReset(rt: RuntimeState): void {
   rt.waitingForChildren = false
   rt.generation += 1
   cancelCompletionTimer(rt)
+  cancelErrorTimer(rt)
 }
