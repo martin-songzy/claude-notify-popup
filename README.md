@@ -65,6 +65,7 @@ Claude Code won't fetch https://github.com/martin-songzy/claude-notify-popup.git
 - **重启恢复默认**：每次重新打开 Claude Code 默认恢复「弹窗开、Telegram 关」。
 - **底部状态栏单行展示**：直接在输入框底栏右侧显示 `弹窗:开 TG:关`，不额外占用新行。
 - **4 类通知时机**：任务完成（带 1.5 秒防抖与子代理等待）、等待权限/确认、请求报错、子代理运行满 30 分钟超时提醒。
+- **自动联动 `model-retry`（松耦合）**：如果同时安装了 [`claude-model-retry`](https://github.com/martin-songzy/claude-model-retry)，在自动重试与切换备用模型期间不会重复触发错误弹窗或 Telegram 告警；只有关闭重试、遇到不可重试错误或所有模型均失败彻底停止时才正常告警。未安装 `model-retry` 时独立运行，无任何依赖。
 
 ## 配置 Telegram
 
